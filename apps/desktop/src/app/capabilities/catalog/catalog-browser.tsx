@@ -44,7 +44,7 @@ import { CatalogCard, type CatalogCardVariant } from './catalog-card'
 import { type CatalogEntry, type CatalogKind, useCatalog } from './catalog-data'
 import { CatalogDetail } from './catalog-detail'
 import { CatalogDetailDialog } from './catalog-detail-dialog'
-import { CatalogDiscovery } from './catalog-discovery'
+import { CatalogDiscovery, ProviderMoreButton, type SourceMore } from './catalog-discovery'
 import { type CatalogDrilldown, CatalogDrilldownHead, useCatalogDrilldown } from './catalog-drilldown'
 import { CatalogFilterBar } from './catalog-filter-bar'
 import { CatalogListRow } from './catalog-list-row'
@@ -57,14 +57,14 @@ import {
   type CatalogSortChoice,
   catalogSortOptions,
   catalogSortValues,
-  catalogSources,
   catalogTags,
   checkedCatalogSort,
   filterCatalog,
   rankCatalogMatches,
   relatedEntries,
   resolveCatalogSort,
-  sortCatalog
+  sortCatalog,
+  sourceFacetValues
 } from './catalog-query'
 import { CatalogSkeleton } from './catalog-skeleton'
 import {
@@ -74,7 +74,7 @@ import {
   skillCategoryGrouping
 } from './skills-category-groups'
 import { $catalogCardView } from './store'
-import { useCatalogFilters } from './use-catalog-filters'
+import { useCatalogFilters, useSourceRetirement } from './use-catalog-filters'
 
 interface CatalogBrowserProps {
   kind: CatalogKind
@@ -107,6 +107,10 @@ interface CatalogBrowserProps {
   /** Returning `false` suppresses both the action slot and the uninstalled Install fallback. */
   renderInstalledAction?: (entry: CatalogEntry, surface?: 'detail' | 'item') => ReactNode | false
   selectedEntryId?: string | null
+  detailSuppressed?: boolean
+  sources?: Record<string, string>
+  /** Provider sources with a further page and the fetch that loads it; rendered under their rows. */
+  sourceMore?: SourceMore
   /** List what is installed and nothing else: no library section, and no library fetch. Installing
    *  happens on the page the banner links to. */
   installedOnly?: boolean
@@ -115,6 +119,8 @@ interface CatalogBrowserProps {
   /** Tells the page shell to hide its own header while the category page is open. */
   onDrilldownChange?: (active: boolean) => void
 }
+
+const showCatalogDetail = (open: boolean, suppressed?: boolean) => open && !suppressed
 
 const PAGE_SIZE = 24
 
@@ -184,6 +190,7 @@ function mergeInstalled(
     return [
       {
         ...entry,
+        ...(installed.provider ? { provider: installed.provider, management: installed.management } : {}),
         id: installed.id,
         version: installed.version || entry.version,
         locked: installed.locked,
@@ -205,9 +212,10 @@ const catalogRows = memoArgs(
     data: CatalogEntry[],
     installedEntries: CatalogEntry[],
     matchInstalled: ((entry: CatalogEntry) => CatalogEntry | undefined) | undefined,
-    isSuperseded: ((entry: CatalogEntry) => boolean) | undefined
+    isSuperseded: ((entry: CatalogEntry) => boolean) | undefined,
+    sources: Record<string, string> | undefined
   ) => {
-    const entries = mergeInstalled(data, installedEntries, matchInstalled)
+    const entries = leadWithProviders(mergeInstalled(data, installedEntries, matchInstalled), sources)
     const visible = isSuperseded ? entries.filter(entry => !isSuperseded(entry)) : entries
 
     return { entries, visible, updateCount: visible.filter(entry => entry.updateAvailable).length }
@@ -221,19 +229,29 @@ const catalogResults = memoArgs(
     query: string,
     isInstalled: (entry: CatalogEntry) => boolean,
     kind: CatalogKind,
-    sort: CatalogSort
+    sort: CatalogSort,
+    sources: Record<string, string> | undefined
   ) => {
     // Searching always ranks by name first (exact, prefix, contains, then metadata and prose); the
-    // chosen order (Relevance = most starred) only orders rows inside each tier.
+    // chosen order (Relevance = most starred) only orders rows inside each tier. A registered
+    // source's rows still lead a Relevance search, as they lead the unsearched feed, so a team skill
+    // is never paged behind the public feed. An explicit sort keeps its own order.
     const ordered = sortCatalog(filterCatalog(visible, facets, query, isInstalled, kind), sort, kind)
 
-    return query ? rankCatalogMatches(ordered, query, isInstalled) : ordered
+    if (!query) { return ordered }
+
+    const ranked = rankCatalogMatches(ordered, query, isInstalled)
+
+    return sort === 'relevance' ? leadWithProviders(ranked, sources) : ranked
   }
 )
 
 const memoCatalogById = memoArgs((visible: CatalogEntry[]) => new Map(visible.map(entry => [entry.id, entry])))
 const memoCatalogCategories = memoArgs((visible: CatalogEntry[]) => catalogCategories(visible))
-const memoCatalogSources = memoArgs((visible: CatalogEntry[], kind: CatalogKind) => catalogSources(visible, kind))
+const memoCatalogSources = memoArgs(
+  (visible: CatalogEntry[], kind: CatalogKind, sources: Record<string, string> | undefined) =>
+    sourceFacetValues(visible, kind, sources)
+)
 const memoCatalogTags = memoArgs((visible: CatalogEntry[], selected: string[], limit: number) =>
   catalogTags(visible, selected, limit)
 )
@@ -484,6 +502,7 @@ interface CatalogControlRowsProps {
   resultCount: number
   searchHints?: string[]
   sortControl: ReactNode
+  sourceLabels?: Record<string, string>
   sources: string[]
   tags: React.ComponentProps<typeof CatalogFilterBar>['tags']
   twoRow: boolean
@@ -509,6 +528,7 @@ function CatalogControlRows({
   resultCount,
   searchHints,
   sortControl,
+  sourceLabels,
   sources,
   tags,
   twoRow,
@@ -532,6 +552,7 @@ function CatalogControlRows({
       resultCount={resultCount}
       sortControl={sortControl}
       sortInline={twoRow}
+      sourceLabels={sourceLabels}
       sources={sources}
       tags={tags}
       updateCount={updateCount}
@@ -585,7 +606,9 @@ function CatalogFilteredCards({
   grid,
   more,
   onClear,
-  onMore
+  onMore,
+  sourceMore,
+  sources
 }: {
   entries: CatalogEntry[]
   card: React.ComponentProps<typeof CatalogDiscovery>['card']
@@ -594,6 +617,8 @@ function CatalogFilteredCards({
   more: boolean
   onClear: () => void
   onMore: () => void
+  sourceMore?: SourceMore
+  sources?: Record<string, string>
 }) {
   const cards = entries.map((entry, index) => card(entry, index, 'default'))
 
@@ -615,6 +640,7 @@ function CatalogFilteredCards({
         </div>
       )}
       {more && <CatalogMoreButton onMore={onMore} />}
+      <ProviderMoreButton labels={sources} more={sourceMore} />
     </div>
   )
 }
@@ -634,7 +660,10 @@ const CatalogCards = memo(function CatalogCards({
   onCategory,
   onClear,
   onMore,
-  scrollKey
+  onSource,
+  scrollKey,
+  sourceMore,
+  sources
 }: {
   actions?: ReactNode
   card: React.ComponentProps<typeof CatalogDiscovery>['card']
@@ -653,7 +682,10 @@ const CatalogCards = memo(function CatalogCards({
   onCategory: (category: string) => void
   onClear: () => void
   onMore: () => void
+  onSource: (source: string) => void
   scrollKey: string
+  sourceMore?: SourceMore
+  sources?: Record<string, string>
 }) {
   const selectedCategories =
     kind === 'skills'
@@ -673,6 +705,9 @@ const CatalogCards = memo(function CatalogCards({
               kind={kind}
               narrowed={discoveryFacets.sources.length > 0 || selectedCategories > 1}
               onCategory={onCategory}
+              onSource={onSource}
+              sourceMore={sourceMore}
+              sources={sources}
             />
           </div>
         )}
@@ -684,6 +719,8 @@ const CatalogCards = memo(function CatalogCards({
             more={entries.length > limit}
             onClear={onClear}
             onMore={onMore}
+            sourceMore={sourceMore}
+            sources={sources}
           />
         )}
       </div>
@@ -694,6 +731,19 @@ const CatalogCards = memo(function CatalogCards({
 /** Related picks are only worth computing while a detail is on screen. */
 const detailRelated = (entries: CatalogEntry[], selected: CatalogEntry | undefined, shown: boolean) =>
   selected && shown ? relatedEntries(entries, selected, RELATED_COUNT) : []
+
+/** A filtered view extends only the provider sources its source facet keeps. */
+const visibleSourceMore = (facets: CatalogFacets, sourceMore?: SourceMore) =>
+  sourceMore && facets.sources.length
+    ? { ...sourceMore, sources: sourceMore.sources.filter(source => facets.sources.includes(source)) }
+    : sourceMore
+
+/** Provider rows lead the feed order; appended, they sit behind every page of the public feed. */
+const leadWithProviders = (entries: CatalogEntry[], sources?: Record<string, string>) =>
+  sources ? [...entries.filter(entry => entry.provider), ...entries.filter(entry => !entry.provider)] : entries
+
+/** A provider preview is fetched from the provider, so the public snapshot hint does not apply. */
+const detailFooter = (selected: CatalogEntry, snapshotHint: string) => (selected.provider ? undefined : snapshotHint)
 
 /** Shelves (not a flat grid) while nothing narrows or ranks by use the catalog, and also
  *  while only tiers (plugins) or several categories do: Official / Verified
@@ -1087,6 +1137,30 @@ function useDetailExitOnChange(entryId: string | undefined, onDetailExit?: () =>
   )
 }
 
+// A merged skills category folds several raw feed keys; drilling it selects all of them so
+// the menu checkbox, drill trail and one-click clear describe the same canonical category.
+function useSkillCategoryGrouping(
+  redesign: boolean,
+  kind: CatalogKind,
+  categories: ReturnType<typeof catalogCategories>,
+  chooseCategory: (value: string | readonly string[]) => void
+) {
+  const grouping = useMemo(
+    () => (redesign && kind === 'skills' ? skillCategoryGrouping(categories) : null),
+    [redesign, kind, categories]
+  )
+  const resolveCategoryValues = useCallback(
+    (value: string) => (grouping ? categoryValues(value, grouping) : [value]),
+    [grouping]
+  )
+  const chooseCategoryValue = useCallback(
+    (value: string) => chooseCategory(resolveCategoryValues(value)),
+    [chooseCategory, resolveCategoryValues]
+  )
+
+  return { grouping, resolveCategoryValues, chooseCategoryValue }
+}
+
 /** True when clearing detailOpen actually hides the detail surface (dialogs or <sm single-column Classic list). */
 function hidesDetailOnClose(inDialog: boolean): boolean {
   return inDialog || (typeof window !== 'undefined' && Boolean(window.matchMedia?.('(width < 40rem)').matches))
@@ -1148,6 +1222,9 @@ export const CatalogBrowser = memo(function CatalogBrowser({
   renderInstalledAction,
   installedOnly,
   selectedEntryId,
+  detailSuppressed,
+  sources,
+  sourceMore,
   query,
   onQueryChange,
   searchHints,
@@ -1206,6 +1283,7 @@ export const CatalogBrowser = memo(function CatalogBrowser({
 
   const filters = useCatalogFilters(kind, resetSelection)
   const { chooseCategory, facets, restore, setSort, setSortQuiet, sort: sortChoice, toggleCategory, toggleTag } = filters
+  useSourceRetirement(sources, facets.sources, filters.dropSources)
 
   // `auto` follows the query: Relevance while searching, the kind's browse default otherwise. An
   // explicit pick (Name, Newest, …) sticks until the user changes it.
@@ -1249,27 +1327,14 @@ export const CatalogBrowser = memo(function CatalogBrowser({
   // the shell's header hidden.
   useEffect(() => () => onDrilldownChange?.(false), [onDrilldownChange])
 
-  const { entries, visible, updateCount } = catalogRows(data ?? NO_ROWS, installed, matchInstalled, isSuperseded)
+  const { entries, visible, updateCount } = catalogRows(data ?? NO_ROWS, installed, matchInstalled, isSuperseded, sources)
 
-  const filtered = catalogResults(visible, facets, deferredQuery, isInstalled, kind, sort)
+  const filtered = catalogResults(visible, facets, deferredQuery, isInstalled, kind, sort, sources)
   const visibleById = memoCatalogById(visible)
   const categories = memoCatalogCategories(visible)
-  const sources = memoCatalogSources(visible, kind)
+  const sourceFacets = memoCatalogSources(visible, kind, sources)
   const tags = memoCatalogTags(visible, facets.tags, TAG_LIMIT)
-  // A merged skills category folds several raw feed keys; drilling it selects all of them so
-  // the menu checkbox, drill trail and one-click clear describe the same canonical category.
-  const grouping = useMemo(
-    () => (redesign && kind === 'skills' ? skillCategoryGrouping(categories) : null),
-    [redesign, kind, categories]
-  )
-  const resolveCategoryValues = useCallback(
-    (value: string) => (grouping ? categoryValues(value, grouping) : [value]),
-    [grouping]
-  )
-  const chooseCategoryValue = useCallback(
-    (value: string) => chooseCategory(resolveCategoryValues(value)),
-    [chooseCategory, resolveCategoryValues]
-  )
+  const { grouping, resolveCategoryValues, chooseCategoryValue } = useSkillCategoryGrouping(redesign, kind, categories, chooseCategory)
 
   const discover = isDiscoverView(facets, deferredQuery, kind, sort, grouping)
   const pageOrder = filtered
@@ -1419,7 +1484,7 @@ export const CatalogBrowser = memo(function CatalogBrowser({
     return (
       <AgentCatalog
         actions={actions}
-        detailOpen={detailOpen}
+        detailOpen={showCatalogDetail(detailOpen, detailSuppressed)}
         details={details}
         entries={filtered}
         error={error}
@@ -1475,7 +1540,8 @@ export const CatalogBrowser = memo(function CatalogBrowser({
             resultCount={filtered.length}
             searchHints={searchHints}
             sortControl={sortControl}
-            sources={sources}
+            sourceLabels={sources}
+            sources={sourceFacets}
             tags={tags}
             twoRow={twoRow}
             updateCount={updateCount}
@@ -1508,7 +1574,10 @@ export const CatalogBrowser = memo(function CatalogBrowser({
                   onCategory={drill}
                   onClear={clearFilters}
                   onMore={loadMore}
+                  onSource={filters.toggleSource}
                   scrollKey={scrollKey}
+                  sourceMore={visibleSourceMore(facets, sourceMore)}
+                  sources={sources}
                 />
                 <CatalogDetailOverlay
                   details={details}
@@ -1519,7 +1588,7 @@ export const CatalogBrowser = memo(function CatalogBrowser({
                   }}
                   onOpenChange={handleDetailOpenChange}
                   onSelect={setSelectedId}
-                  open={detailOpen}
+                  open={showCatalogDetail(detailOpen, detailSuppressed)}
                   order={pageOrder}
                   selected={selected}
                 />
@@ -1550,8 +1619,9 @@ export const CatalogBrowser = memo(function CatalogBrowser({
                     {filtered.length > limit && (
                       <CatalogMoreButton onMore={() => setLimit(value => value + PAGE_SIZE)} />
                     )}
+                    <ProviderMoreButton labels={sources} more={visibleSourceMore(facets, sourceMore)} />
                   </ListColumn>
-                  <DetailColumn footer={c.snapshotHint}>
+                  <DetailColumn footer={detailFooter(selected, c.snapshotHint)}>
                     <div className="sm:hidden">
                       <Button onClick={() => handleDetailOpenChange(false)} size="sm" variant="text">
                         <Codicon name="arrow-left" />

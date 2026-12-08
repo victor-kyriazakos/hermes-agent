@@ -21,6 +21,7 @@ import { CatalogCategoryFacet } from './skills-category-menu'
 interface CatalogFilterBarProps {
   kind: CatalogKind
   sources: string[]
+  sourceLabels?: Record<string, string>
   categories: ReadonlyArray<readonly [string, { label: string; count: number }]>
   tags: FacetRow[]
   facets: CatalogFacets
@@ -41,6 +42,9 @@ interface CatalogFilterBarProps {
 
 /** Chips shown before the rest collapse behind "+N"; a selected chip always shows. */
 const VISIBLE_CHIPS = 3
+
+const sourceFacetLabel = (value: string, tierLabel: string | undefined, sourceLabels?: Record<string, string>) =>
+  tierLabel ?? sourceLabels?.[value] ?? catalogLabel(value)
 
 /** The popover's "Sort by" field; row 2 hides it because Sort stands beside Filters (HADESK-336). */
 function FilterSortField({ control, inline, label }: { control: ReactNode; inline: boolean; label: string }) {
@@ -95,7 +99,7 @@ export function CatalogFilterBar(props: CatalogFilterBarProps) {
   }, [grouping, props.categories])
   const sourceRows = props.sources.map(value => ({
     value,
-    label: tierLabel(value) ?? catalogLabel(value),
+    label: sourceFacetLabel(value, tierLabel(value), props.sourceLabels),
     values: [value] as readonly string[]
   }))
   const rows = mode === 'categories' ? categoryRows : sourceRows
